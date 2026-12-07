@@ -1,0 +1,205 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Send one request through the installed vterm helper and its scoped Emacs API.
+set -euo pipefail
+
+if (( $# == 0 )) || [[ $1 == --help || $1 == help ]]; then
+    cat <<'HELP'
+Usage: eldritch-request [--config HANDOFF] [--async] COMMAND [ARGUMENTS...]
+  file PATH [LINE [END]] [--lines START:END] [--center]
+       [--display buffer|right|below|frame|review] [--pane ID]
+       [--new-pane] [--focus] [--with-git-diff] [--staged] [--json]
+  split right|below PATH [--pane ID] [--lines START:END] [--focus]
+  frame FILE... [--layout columns|rows] [--focus]
+  diff DIRECTORY [staged|unstaged] [--display LAYOUT] [--pane ID]
+  status [--ascii]
+  refresh PATH
+  clear [PATH | --pane ID]
+  review DIRECTORY
+  me|redraw|balance [--pane ID]
+  request JSON_FILE|-
+  doctor
+Commands use native vterm requests. Results confirm Emacs completion by default.
+Pane targets belong to this terminal. --async sends without waiting for a reply.
+M-x eldritch-scary-copy-handoff copies a per-vterm HANDOFF path for a
+running chat; pass it here with --config. The handoff expires with that vterm.
+HELP
+    exit 0
+fi
+async=false
+config=
+while (( $# )); do
+    case $1 in
+        --async)
+            async=true
+            shift
+            ;;
+        --config)
+            if (( $# < 2 )); then
+                printf 'Usage: eldritch-request [--config HANDOFF] [--async] COMMAND [ARGUMENTS...]\n' >&2
+                exit 2
+            fi
+            if [[ -z $2 ]]; then
+                printf 'Eldritch: --config needs a nonempty HANDOFF path.\n' >&2
+                exit 2
+            fi
+            [[ -z $config ]] || {
+                printf 'Eldritch: use --config only once.\n' >&2
+                exit 2
+            }
+            config=$2
+            shift 2
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+if (( $# == 0 )) || [[ $1 == doctor && $# != 1 ]]; then
+    printf 'Usage: eldritch-request [--config HANDOFF] [--async] COMMAND [ARGUMENTS...]\n' >&2
+    exit 2
+fi
+
+eldritch-routing-error() {
+    printf 'Eldritch: invalid routing handoff: %s\n' "$1" >&2
+    exit 2
+}
+
+eldritch-load-routing-handoff() {
+    local file=$1 metadata owner mode size directory directory_metadata directory_owner directory_mode
+    local line prefix value i
+    local -a lines keys=(ELDRITCH_VTERM_SHELL ELDRITCH_VTERM_TTY ELDRITCH_VTERM_INSTANCE ELDRITCH_VTERM_REPLY_DIR)
+
+    [[ $file == /* && $file != *$'\n'* ]] || eldritch-routing-error "expected an absolute handoff path"
+    [[ -f $file && ! -L $file && -r $file ]] || eldritch-routing-error "handoff must be a readable regular file"
+    metadata=$(stat -c '%u %a %s' -- "$file") || eldritch-routing-error "cannot inspect handoff file"
+    read -r owner mode size <<< "$metadata"
+    [[ $owner == "$EUID" ]] || eldritch-routing-error "handoff is not owned by this user"
+    if [[ ! $mode =~ ^[0-7]{3,4}$ ]] || (( (8#$mode & 077) != 0 )); then
+        eldritch-routing-error "handoff file must be private"
+    fi
+    (( size <= 4096 )) || eldritch-routing-error "handoff file is too large"
+
+    mapfile -t lines < "$file" || eldritch-routing-error "cannot read handoff file"
+    (( ${#lines[@]} == 5 )) || eldritch-routing-error "unexpected handoff format"
+    [[ ${lines[0]} == eldritch-routing-v1 ]] || eldritch-routing-error "unsupported handoff version"
+    for i in "${!keys[@]}"; do
+        line=${lines[$((i + 1))]}
+        prefix=${keys[$i]}=
+        [[ $line == "$prefix"* ]] || eldritch-routing-error "unexpected handoff field"
+        value=${line#"$prefix"}
+        [[ $value != *$'\r'* ]] || eldritch-routing-error "invalid control character in handoff"
+        case ${keys[$i]} in
+            ELDRITCH_VTERM_SHELL) ELDRITCH_VTERM_SHELL=$value ;;
+            ELDRITCH_VTERM_TTY) ELDRITCH_VTERM_TTY=$value ;;
+            ELDRITCH_VTERM_INSTANCE) ELDRITCH_VTERM_INSTANCE=$value ;;
+            ELDRITCH_VTERM_REPLY_DIR) ELDRITCH_VTERM_REPLY_DIR=$value ;;
+        esac
+    done
+
+    [[ -n $ELDRITCH_VTERM_SHELL && -n $ELDRITCH_VTERM_TTY && -n $ELDRITCH_VTERM_REPLY_DIR ]] ||
+        eldritch-routing-error "required handoff fields are empty"
+    [[ -z $ELDRITCH_VTERM_INSTANCE || $ELDRITCH_VTERM_INSTANCE =~ ^[0-9]+$ ]] ||
+        eldritch-routing-error "invalid Flatpak instance ID"
+    [[ $file == "$ELDRITCH_VTERM_REPLY_DIR/eldritch-routing.conf" ]] ||
+        eldritch-routing-error "handoff must be inside its reply directory"
+    directory=$ELDRITCH_VTERM_REPLY_DIR
+    [[ -d $directory && ! -L $directory ]] || eldritch-routing-error "reply directory is unavailable"
+    directory_metadata=$(stat -c '%u %a' -- "$directory") || eldritch-routing-error "cannot inspect reply directory"
+    read -r directory_owner directory_mode <<< "$directory_metadata"
+    [[ $directory_owner == "$EUID" ]] || eldritch-routing-error "reply directory is not owned by this user"
+    if [[ ! $directory_mode =~ ^[0-7]{3,4}$ ]] || (( (8#$directory_mode & 077) != 0 )); then
+        eldritch-routing-error "reply directory must be private"
+    fi
+}
+
+if [[ -n $config ]]; then
+    eldritch-load-routing-handoff "$config"
+fi
+
+# Read declarative requests in the caller's namespace, before flatpak enter.
+if [[ $1 == request ]]; then
+    if (( $# != 2 )); then
+        printf 'Usage: eldritch-request request JSON_FILE|-\n' >&2
+        exit 2
+    fi
+    payload=$(head -c 65537 -- "$2")
+    set -- json "$payload"
+fi
+
+missing=()
+for name in ELDRITCH_VTERM_SHELL ELDRITCH_VTERM_TTY; do
+    [[ -n ${!name:-} ]] || missing+=("$name")
+done
+[[ ${ELDRITCH_VTERM_INSTANCE+x} ]] || missing+=(ELDRITCH_VTERM_INSTANCE)
+if (( ${#missing[@]} )); then
+    printf 'Eldritch: missing editor routing variables: %s\n' "${missing[*]}" >&2
+    cat >&2 <<'HELP'
+Run M-x eldritch-scary-reload in Emacs to reload the saved integration code.
+If that command is unavailable, use M-x load-file to load eldritch-scary.el
+from your package checkout.
+For an existing chat, run M-x eldritch-scary-copy-handoff in the target
+vterm, paste its path into the chat, and pass it with --config HANDOFF.
+The handoff supplies current routing values without changing the running CLI's
+environment. A fresh C-c a s session also receives current routing values.
+Custom launchers must export these values after creating vterm and before starting
+the CLI; preserve them in tool subprocesses. ELDRITCH_VTERM_INSTANCE is empty for
+native Emacs and identifies the originating Flatpak instance otherwise.
+Do not guess the PTY or instance, or set them globally in shell startup files.
+HELP
+    exit 2
+fi
+
+current_instance=
+if [[ -r /.flatpak-info ]]; then
+    while IFS='=' read -r key value; do
+        [[ $key != instance-id ]] || current_instance=$value
+    done < /.flatpak-info
+fi
+
+# The child shell expands its own positional arguments and routing values.
+# shellcheck disable=SC2016
+request=(/bin/bash -c '
+    set -e
+    if [[ ! -f "$1" || ! -r "$1" ]]; then
+        printf "Eldritch: ELDRITCH_VTERM_SHELL is not readable: %s; launch a fresh session with C-c a s.\n" "$1" >&2
+        exit 2
+    fi
+    if ! { [[ -c "$2" && -w "$2" ]] && [[ -t 3 ]] 3< "$2"; }; then
+        printf "Eldritch: ELDRITCH_VTERM_TTY is not a writable terminal device: %s; launch a fresh session with C-c a s.\n" "$2" >&2
+        exit 2
+    fi
+    if [[ $6 == doctor ]]; then
+        printf "Eldritch routing checks passed.\nHelper: %s\nTerminal: %s\nInstance: %s\n" "$1" "$2" "${3:-native Emacs}"
+        printf "No request sent. Emacs attachment, visibility, and session scope are not checked.\n"
+        exit 0
+    fi
+    helper=$1 terminal=$2 replies=$4 async=$5
+    shift 5
+    if [[ $async == false && ( -z $replies || ! -d $replies || ! -w $replies ) ]]; then
+        printf "Eldritch: completion directory unavailable; launch a fresh attached session or use --async.\n" >&2
+        exit 2
+    fi
+    source "$helper"
+    if [[ $async == true ]]; then
+        { vterm_cmd eldritch "$@"; printf "\n"; } > "$terminal"
+        exit 0
+    fi
+    token=$(od -An -N16 -tx1 /dev/urandom | tr -d " \n")
+    ok=$replies/$token.ok error=$replies/$token.error
+    cleanup() { rm -f -- "$ok" "$error"; }
+    trap cleanup EXIT
+    { vterm_cmd eldritch "@$token" "$@"; printf "\n"; } > "$terminal"
+    for ((attempt=0; attempt<200; attempt++)); do
+        if [[ -f $ok ]]; then cat -- "$ok"; exit 0; fi
+        if [[ -f $error ]]; then cat -- "$error" >&2; exit 1; fi
+        sleep 0.05
+    done
+    printf "Eldritch: no completion received within 10 seconds; inspect Emacs Messages before retrying.\n" >&2
+    exit 1
+' eldritch "$ELDRITCH_VTERM_SHELL" "$ELDRITCH_VTERM_TTY" "$ELDRITCH_VTERM_INSTANCE" "${ELDRITCH_VTERM_REPLY_DIR:-}" "$async" "$@")
+
+if [[ -n $ELDRITCH_VTERM_INSTANCE && $ELDRITCH_VTERM_INSTANCE != "$current_instance" ]]; then
+    exec flatpak enter "$ELDRITCH_VTERM_INSTANCE" "${request[@]}"
+fi
+exec "${request[@]}"
