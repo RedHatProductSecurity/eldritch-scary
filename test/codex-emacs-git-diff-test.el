@@ -1,0 +1,168 @@
+;;; codex-emacs-git-diff-test.el --- Git viewer tests -*- lexical-binding: t; -*-
+;; SPDX-License-Identifier: GPL-3.0-or-later
+(require 'ert)
+(require 'codex-test-policy
+         (expand-file-name "codex-test-policy" (file-name-directory (or load-file-name buffer-file-name))))
+(require 'codex-emacs-view)
+
+(defun codex-git-test--git (root &rest args)
+  (let ((default-directory root))
+    (with-temp-buffer
+      (unless (= 0 (apply #'process-file "git" nil t nil args))
+        (ert-fail (buffer-string))))))
+
+(defun codex-git-test--request (root &optional staged)
+  (base64-encode-string
+   (encode-coding-string (json-serialize `((root . ,root) (staged . ,(if staged t :false)))) 'utf-8) t))
+
+(codex-test-deftest codex-git-diff-requires-explicit-boolean-before-reading-git ()
+  (let ((root (make-temp-file "codex-git-booleans-" t))
+        read-git)
+    (unwind-protect
+        (cl-letf (((symbol-function 'codex-emacs-git-diff--buffer)
+                   (lambda (&rest _) (setq read-git t) (error "Unexpected Git read"))))
+          (dolist (value '(missing nil 0 1 "false" [] ((unexpected . t))))
+            (let* ((data (append `((root . ,root))
+                                 (unless (eq value 'missing) `((staged . ,value)))))
+                   (err (should-error (codex-emacs-git-diff--show data))))
+              (should (equal (error-message-string err) "Expected a boolean staged option"))))
+          (should-not read-git))
+      (delete-directory root t))))
+
+(codex-test-deftest codex-git-diff-scopes-refresh-focus-and-unsaved-source ()
+  (let* ((root (file-name-as-directory (make-temp-file "codex-git-" t)))
+         (file (expand-file-name "source file.txt" root))
+         source unstaged staged)
+    (unwind-protect
+        (save-window-excursion
+          (codex-git-test--git root "init" "--quiet")
+          (with-temp-file file (insert "staged text\n"))
+          (codex-git-test--git root "add" "--" "source file.txt")
+          (with-temp-file file (insert "working text\n"))
+          (with-temp-file (expand-file-name "untracked.txt" root) (insert "untracked secret\n"))
+          (setq source (find-file-noselect file))
+          (with-current-buffer source (erase-buffer) (insert "unsaved work\n"))
+          (let ((window (selected-window))
+                (index-before (with-temp-buffer
+                                (insert-file-contents-literally (expand-file-name ".git/index" root))
+                                (buffer-string))))
+            (cl-letf (((symbol-function 'codex-emacs-view--frame) (lambda (&optional _) (selected-frame)))
+                    ((symbol-function 'codex-emacs-view--existing-frame) #'selected-frame))
+              (codex-emacs-git-diff-show (codex-git-test--request root))
+              (setq unstaged (get-buffer (format "*Git diff: %s [unstaged]*" root)))
+              (should (get-buffer-window unstaged))
+              (should (eq window (selected-window)))
+              (with-current-buffer unstaged
+                (should buffer-read-only)
+                (should (string-match-p "[+]working text" (buffer-string)))
+                (should (string-match-p "-staged text" (buffer-string)))
+                (should-not (string-match-p "untracked secret\\|unsaved work" (buffer-string)))
+                (with-temp-file file (insert "refreshed disk\n"))
+                (codex-emacs-git-diff-refresh)
+                (should (string-match-p "[+]refreshed disk" (buffer-string))))
+              (codex-emacs-git-diff-show (codex-git-test--request root t))
+              (setq staged (get-buffer (format "*Git diff: %s [staged]*" root)))
+              (with-current-buffer staged
+                (should (string-match-p "[+]staged text" (buffer-string)))
+                (should-not (string-match-p "working text\\|refreshed disk" (buffer-string))))
+              (with-current-buffer source
+                (should (buffer-modified-p))
+                (should (equal (buffer-string) "unsaved work\n")))
+              (should (equal index-before (with-temp-buffer
+                                           (insert-file-contents-literally (expand-file-name ".git/index" root))
+                                           (buffer-string)))))))
+      (dolist (buffer (list source unstaged staged))
+        (when (buffer-live-p buffer)
+          (with-current-buffer buffer (set-buffer-modified-p nil))
+          (kill-buffer buffer)))
+      (delete-directory root t))))
+
+(codex-test-deftest codex-git-diff-disables-external-tools-filters-and-environment-redirection ()
+  (let* ((root (file-name-as-directory (make-temp-file "codex-git-tools-" t)))
+         (file (expand-file-name "source.txt" root))
+         (helper (expand-file-name "helper" root))
+         (marker (expand-file-name "invoked" root)))
+    (unwind-protect
+        (progn
+          (codex-git-test--git root "init" "--quiet")
+          (with-temp-file file (insert "baseline\n"))
+          (codex-git-test--git root "add" "--" "source.txt")
+          (with-temp-file file (insert "changed\n"))
+          (with-temp-file helper (insert "#!/bin/sh\ntouch " (shell-quote-argument marker) "\nexit 1\n"))
+          (set-file-modes helper #o700)
+          (with-temp-file (expand-file-name ".gitattributes" root)
+            (insert "*.txt diff=test filter=test\n"))
+          (dolist (key '("diff.external" "diff.test.textconv" "filter.test.clean"
+                         "filter.test.process" "core.fsmonitor"))
+            (codex-git-test--git root "config" key helper))
+          (codex-git-test--git root "config" "filter.test.required" "true")
+          (let ((process-environment (copy-sequence process-environment)))
+            (setenv "GIT_DIR" "/nonexistent/wrong-repository")
+            (setenv "GIT_EXTERNAL_DIFF" helper)
+            (should (string-match-p "[+]changed" (codex-emacs-git-diff--contents root nil))))
+          (should-not (file-exists-p marker)))
+      (delete-directory root t))))
+
+(codex-test-deftest codex-git-diff-rejects-non-repo-and-large-output ()
+  (let ((root (file-name-as-directory (make-temp-file "codex-git-invalid-" t))))
+    (unwind-protect
+        (cl-letf (((symbol-function 'codex-emacs-view--frame)
+                   (lambda () (ert-fail "Invalid repo reached GUI"))))
+          (should-error (codex-emacs-git-diff-show (codex-git-test--request root)))
+          (codex-git-test--git root "init" "--quiet")
+          (let ((codex-emacs-git-diff--limit 3))
+            (should-error (codex-emacs-git-diff--run root '("rev-parse" "--show-toplevel")))))
+      (delete-directory root t))))
+
+(codex-test-deftest codex-git-file-pair-scopes-literal-path-refreshes-and-closes ()
+  (let* ((root (file-name-as-directory (make-temp-file "codex-git-pair-" t)))
+         (file (expand-file-name "[target].txt" root))
+         source unstaged staged)
+    (unwind-protect
+        (save-window-excursion
+          (delete-other-windows)
+          (codex-git-test--git root "init" "--quiet")
+          (with-temp-file file (insert "staged target\n"))
+          (with-temp-file (expand-file-name "other.txt" root) (insert "staged other\n"))
+          (codex-git-test--git root "--literal-pathspecs" "add" "--" "[target].txt" "other.txt")
+          (with-temp-file file (insert "working target\n"))
+          (with-temp-file (expand-file-name "other.txt" root) (insert "working other\n"))
+          (setq source (find-file-noselect file))
+          (with-current-buffer source (erase-buffer) (insert "unsaved work\n"))
+          (let ((origin (selected-window)))
+            (cl-letf (((symbol-function 'codex-emacs-view--existing-frame) #'selected-frame)
+                      ((symbol-function 'codex-emacs-view--frame) (lambda (&optional _) (selected-frame))))
+              (codex-emacs-view-open (codex-view-test--request file 1 nil "buffer" t))
+              (should (= 2 (length (window-list))))
+              (should (eq origin (selected-window)))
+              (should (eq (window-buffer origin) source))
+              (let ((diff-window (window-in-direction 'right origin)))
+                (setq unstaged (window-buffer diff-window))
+                (with-current-buffer unstaged
+                  (should (equal codex-emacs-git-diff--file "[target].txt"))
+                  (should (string-match-p "[+]working target" (buffer-string)))
+                  (should-not (string-match-p "other\\|unsaved work" (buffer-string)))
+                  (with-temp-file file (insert "refreshed target\n"))
+                  (codex-emacs-git-diff-refresh)
+                  (should (string-match-p "[+]refreshed target" (buffer-string))))
+                (codex-emacs-view-open (codex-view-test--request file 1 nil "buffer" t t))
+                (should (= 2 (length (window-list))))
+                (setq staged (window-buffer diff-window))
+                (with-current-buffer staged
+                  (should codex-emacs-git-diff--staged)
+                  (should (string-match-p "[+]staged target" (buffer-string)))
+                  (should-not (string-match-p "other\\|refreshed target" (buffer-string))))
+                (with-selected-window diff-window
+                  (call-interactively (lookup-key codex-emacs-git-diff-mode-map (kbd "q"))))
+                (should-not (window-live-p diff-window))
+                (should (= 1 (length (window-list)))))
+              (with-current-buffer source
+                (should (buffer-modified-p))
+                (should (equal (buffer-string) "unsaved work\n"))))))
+      (dolist (buffer (list source unstaged staged))
+        (when (buffer-live-p buffer)
+          (with-current-buffer buffer (set-buffer-modified-p nil))
+          (kill-buffer buffer)))
+      (delete-directory root t))))
+
+;;; codex-emacs-git-diff-test.el ends here

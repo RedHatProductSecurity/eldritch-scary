@@ -1,0 +1,378 @@
+;;; codex-emacs-highlight-test.el --- Range review checks -*- lexical-binding: t; -*-
+;; SPDX-License-Identifier: GPL-3.0-or-later
+(require 'ert)
+(require 'codex-test-policy
+         (expand-file-name "codex-test-policy" (file-name-directory (or load-file-name buffer-file-name))))
+(require 'codex-emacs-view)
+
+(defun codex-highlight-test--request (file lines &optional display diff center)
+  (base64-encode-string
+   (encode-coding-string
+    (json-serialize `((file . ,file)
+                      (line . ,(if (and (vectorp lines) (= (length lines) 2)) (aref lines 0) 2))
+                      (lines . ,lines) (center . ,(if center t :false))
+                      (display . ,(or display "buffer")) (git-diff . ,(if diff t :false))))
+    'utf-8) t))
+
+(defmacro codex-highlight-test--fixture (&rest body)
+  "Run BODY with a private three-line file and simulated graphical frame."
+  (declare (indent 0))
+  `(let* ((root (file-name-as-directory (make-temp-file "codex-highlight-" t)))
+          (file (expand-file-name "source.txt" root))
+          (codex-emacs-review--projects (make-hash-table :test #'equal))
+          (name (frame-parameter nil 'name)) buffer)
+     (unwind-protect
+         (save-window-excursion
+           (delete-other-windows)
+           (with-temp-file file (insert "first\nsecond\nthird"))
+           (setq buffer (find-file-noselect file))
+           (cl-letf (((symbol-function 'codex-emacs-view--frame) (lambda (&optional _) (selected-frame)))
+                     ((symbol-function 'codex-emacs-view--existing-frame) #'selected-frame)
+                     ((symbol-function 'make-frame-visible) #'ignore))
+             ,@body))
+       (codex-emacs-highlight-clear)
+       (set-frame-parameter nil 'name (unless (string-match-p "\\`F[0-9]+\\'" name) name))
+       (set-frame-parameter nil 'codex-emacs-review-root nil)
+       (set-frame-parameter nil 'codex-emacs-review-source-window nil)
+       (when (buffer-live-p buffer)
+         (with-current-buffer buffer (set-buffer-modified-p nil)) (kill-buffer buffer))
+       (delete-directory root t))))
+
+(codex-test-deftest codex-highlight-follows-buffers-between-panes-and-keeps-independent-ranges ()
+  (codex-highlight-test--fixture
+    (let ((other-file (expand-file-name "other.txt" root)) other-buffer)
+      (unwind-protect
+          (progn
+            (with-temp-file other-file (insert "alpha\nbeta\ngamma\n"))
+            (codex-emacs-view-open (codex-highlight-test--request file [2 3]))
+            (codex-emacs-view-open (codex-highlight-test--request other-file [1 2] "right"))
+            (setq other-buffer (find-buffer-visiting other-file))
+            (let* ((left (selected-window)) (right (window-in-direction 'right left))
+                   (original (codex-emacs-highlight--get buffer))
+                   (other (codex-emacs-highlight--get other-buffer)))
+              (should (equal (codex-emacs-highlight--lines left) [2 3]))
+              (should (equal (codex-emacs-highlight--lines right) [1 2]))
+              (should-not (overlay-get original 'window))
+              (should-not (overlay-get other 'window))
+              ;; Swapping buffers makes each pane report its new buffer's range.
+              (set-window-buffer left other-buffer)
+              (set-window-buffer right buffer)
+              (should (equal (codex-emacs-highlight--lines left) [1 2]))
+              (should (equal (codex-emacs-highlight--lines right) [2 3]))
+              (with-temp-buffer
+                (insert "unrelated text\n")
+                (set-window-buffer left (current-buffer))
+                (should-not (codex-emacs-highlight--lines left)))
+              ;; Both copies of a buffer share its range, even after a pane closes.
+              (set-window-buffer left buffer)
+              (should (equal (codex-emacs-highlight--lines left) [2 3]))
+              (delete-window right)
+              (codex-emacs-view-open (codex-highlight-test--request file [1 1]))
+              (should-not (overlay-buffer original))
+              (should (eq other (codex-emacs-highlight--get other-buffer)))
+              (with-current-buffer other-buffer (goto-char (point-min)) (insert "new\n"))
+              (switch-to-buffer other-buffer)
+              (should (equal (codex-emacs-highlight--lines left) [1 3]))
+              (switch-to-buffer buffer)
+              (should (equal (codex-emacs-highlight--lines left) [1 1]))
+              ;; Explicit clear removes visible and hidden ranges together.
+              (codex-emacs-highlight-clear
+               (base64-encode-string "{\"action\":\"clear-highlight\"}" t))
+              (should-not (codex-emacs-highlight--get buffer))
+              (should-not (codex-emacs-highlight--get other-buffer))))
+        (when (buffer-live-p other-buffer)
+          (with-current-buffer other-buffer (set-buffer-modified-p nil))
+          (kill-buffer other-buffer))))))
+
+(codex-test-deftest codex-highlight-other-buffer-does-not-erase-remembered-review ()
+  (codex-highlight-test--fixture
+    (let ((other-file (expand-file-name "other.txt" root)) other-buffer)
+      (unwind-protect
+          (progn
+            (with-temp-file other-file (insert "alpha\nbeta\n"))
+            (codex-emacs-view-open (codex-highlight-test--request file [2 3] "review" nil t))
+            (codex-emacs-review--capture (selected-frame))
+            (setf (plist-get (gethash root codex-emacs-review--projects) :frame) nil)
+            (codex-emacs-view-open (codex-highlight-test--request other-file [1 1]))
+            (setq other-buffer (find-buffer-visiting other-file))
+            (let ((request (plist-get (gethash root codex-emacs-review--projects) :request)))
+              (should (equal (alist-get 'lines request) [2 3]))
+              (should (eq (alist-get 'center request) t)))
+            (codex-emacs-review-resume root)
+            (should (equal (codex-emacs-highlight--lines (selected-window)) [2 3]))
+            (should (codex-emacs-highlight--get other-buffer))
+            ;; A new range in this buffer updates the choice captured on resume.
+            (codex-emacs-view-open (codex-highlight-test--request file [1 1]))
+            (codex-emacs-review--capture (selected-frame))
+            (let ((request (plist-get (gethash root codex-emacs-review--projects) :request)))
+              (should (equal (alist-get 'lines request) [1 1]))
+              (should-not (alist-get 'center request)))
+            (codex-emacs-highlight-clear)
+            (codex-emacs-review-resume root)
+            (should-not (codex-emacs-highlight--get buffer))
+            (should-not (codex-emacs-highlight--get other-buffer)))
+        (when (buffer-live-p other-buffer) (kill-buffer other-buffer))))))
+
+(codex-test-deftest codex-highlight-survives-mode-change-and-ends-with-buffer ()
+  (codex-highlight-test--fixture
+    (codex-emacs-view-open (codex-highlight-test--request file [2 3]))
+    (let ((overlay (codex-emacs-highlight--get buffer)))
+      (with-current-buffer buffer (text-mode))
+      (should (eq overlay (codex-emacs-highlight--get buffer)))
+      (should (overlayp (buffer-local-value 'codex-emacs-highlight--end-marker buffer)))
+      (kill-buffer buffer)
+      (should-not (overlay-buffer overlay))
+      (should-not (codex-emacs-highlight--get buffer)))))
+
+(codex-test-deftest codex-highlight-uses-a-fringe-marker-without-coloring-text ()
+  (codex-highlight-test--fixture
+    (codex-emacs-view-open (codex-highlight-test--request file [2 3]))
+    (let* ((overlay (codex-emacs-highlight--get buffer))
+           (marker (overlay-get overlay 'before-string))
+           (bar (overlay-get overlay 'line-prefix))
+           (end-marker (buffer-local-value 'codex-emacs-highlight--end-marker buffer)))
+      (should-not (overlay-get overlay 'face))
+      (should (stringp marker))
+      (should (equal (get-text-property 0 'display marker)
+                     '(left-fringe right-triangle codex-emacs-highlight-marker-face)))
+      (should (equal (get-text-property 0 'display bar)
+                     '(left-fringe filled-rectangle codex-emacs-highlight-marker-face)))
+      (should (overlayp end-marker))
+      (should (< (overlay-start end-marker) (overlay-end end-marker)))
+      (should (equal (get-text-property 0 'display (overlay-get end-marker 'before-string))
+                     '(left-fringe right-triangle codex-emacs-highlight-marker-face)))
+      (with-current-buffer buffer
+        (goto-char (point-min))
+        (forward-line 2)
+        (insert "new\n")
+        (should (= (line-number-at-pos
+                    (overlay-start codex-emacs-highlight--end-marker) t) 4))))))
+
+(codex-test-deftest codex-highlight-center-balances-wrapped-range-in-actual-pane ()
+  (codex-highlight-test--fixture
+    (dolist (layout '("buffer" "right" "below"))
+      (delete-other-windows)
+      (switch-to-buffer buffer)
+      (with-current-buffer buffer
+        (erase-buffer)
+        (dotimes (_ 100) (insert "short\n"))
+        (setq-local truncate-lines nil truncate-partial-width-windows nil word-wrap nil))
+      (codex-emacs-view-open (codex-highlight-test--request file [50 52] layout))
+      (let* ((window (pcase layout
+                       ("right" (window-in-direction 'right))
+                       ("below" (window-in-direction 'below))
+                       (_ (selected-window))))
+             (origin (selected-window))
+             (width (window-body-width window)))
+        ;; Two wrapped lines and a short one take five display rows.
+        (with-current-buffer buffer
+          (save-excursion
+            (goto-char (point-min)) (forward-line 49)
+            (dotimes (_ 2)
+              (insert (make-string (+ width 10) ?x))
+              (forward-line 1))))
+        (codex-emacs-view-open (codex-highlight-test--request file [50 52] layout))
+        (should (= (window-start window) (overlay-start (codex-emacs-highlight--get buffer))))
+        (let ((tick (buffer-chars-modified-tick buffer))
+              (undo (buffer-local-value 'buffer-undo-list buffer)))
+          (codex-emacs-view-open (codex-highlight-test--request file [50 52] layout nil t))
+          (should (eq (selected-window) origin))
+          (should (= (window-point window) (overlay-start (codex-emacs-highlight--get buffer))))
+          (with-current-buffer buffer
+            (let* ((start (overlay-start (codex-emacs-highlight--get buffer)))
+                   (end (overlay-end (codex-emacs-highlight--get buffer)))
+                   (above (count-screen-lines (window-start window) start nil window))
+                   (below (- (window-body-height window) above 5)))
+              (should (= 5 (count-screen-lines start end nil window)))
+              (should (> above 0))
+              (should (<= (abs (- above below)) 1))))
+          (should (= tick (buffer-chars-modified-tick buffer)))
+          (should (eq undo (buffer-local-value 'buffer-undo-list buffer)))
+          (should (buffer-modified-p buffer)))))))
+
+(codex-test-deftest codex-highlight-center-handles-tall-ranges-and-accessible-beginning ()
+  (codex-highlight-test--fixture
+    (with-current-buffer buffer
+      (erase-buffer) (dotimes (_ 100) (insert "short\n")))
+    (dolist (range '([30 70] [1 3]))
+      (codex-emacs-view-open (codex-highlight-test--request file range nil nil t))
+      (should (= (window-start) (overlay-start (codex-emacs-highlight--get buffer)))))
+    (with-current-buffer buffer
+      (goto-char (point-min)) (forward-line 48)
+      (let ((start (point)))
+        (forward-line 12)
+        (narrow-to-region start (point))
+        (let ((end (point-max)))
+          (codex-emacs-view-open (codex-highlight-test--request file [50 52] nil nil t))
+          (should (= start (window-start)))
+          (should (= start (point-min)))
+          (should (= end (point-max))))))))
+
+(codex-test-deftest codex-highlight-center-validates-data-before-changing-view ()
+  (codex-highlight-test--fixture
+    (codex-emacs-view-open (codex-highlight-test--request file [2 3]))
+    (let ((overlay (codex-emacs-highlight--get buffer)))
+      (cl-letf (((symbol-function 'codex-emacs-view--frame) (lambda (&rest _) (ert-fail "Reached GUI"))))
+        (dolist (value '("true" 1 [1] :null))
+          (should-error (codex-emacs-view--open
+                         `((file . ,file) (line . 2) (lines . [2 3]) (center . ,value)))))
+        (should-error (codex-emacs-view--open `((file . ,file) (line . 2) (center . t)))))
+      (should (eq overlay (codex-emacs-highlight--get buffer)))
+      (should (= 1 (length (window-list)))))))
+
+(codex-test-deftest codex-highlight-inclusive-unsaved-range-does-not-edit-text ()
+  (codex-highlight-test--fixture
+    (with-current-buffer buffer (goto-char (point-max)) (insert "\nunsaved"))
+    (let ((tick (buffer-chars-modified-tick buffer))
+          (undo (buffer-local-value 'buffer-undo-list buffer)))
+      (codex-emacs-view-open (codex-highlight-test--request file [2 4]))
+      (should (equal (codex-emacs-highlight--lines (selected-window)) [2 4]))
+      (should (equal (with-current-buffer buffer
+                       (buffer-substring-no-properties (overlay-start (codex-emacs-highlight--get buffer))
+                                                       (overlay-end (codex-emacs-highlight--get buffer))))
+                     "second\nthird\nunsaved"))
+      (should (= tick (buffer-chars-modified-tick buffer)))
+      (should (eq undo (buffer-local-value 'buffer-undo-list buffer)))
+      (should (buffer-modified-p buffer)))))
+
+(codex-test-deftest codex-highlight-invalid-range-preserves-old-highlight-and-layout ()
+  (codex-highlight-test--fixture
+    (codex-emacs-view-open (codex-highlight-test--request file [2 3]))
+    (let ((overlay (codex-emacs-highlight--get buffer)))
+      (cl-letf (((symbol-function 'codex-emacs-view--frame) (lambda (&rest _) (ert-fail "Reached GUI"))))
+        (dolist (range '([0 2] [3 2] [1 4] [1 2147483648] [1] [1 "2"] "1:2"))
+          (should-error (codex-emacs-view-open (codex-highlight-test--request file range)))))
+      (should (eq overlay (codex-emacs-highlight--get buffer)))
+      (should (overlay-buffer overlay))
+      (should (= 1 (length (window-list))))
+      (with-current-buffer buffer
+        (narrow-to-region 7 (point-max))
+        (should-error (codex-emacs-highlight--bounds [1 2]) :type 'user-error)
+        (should (= (point-min) 7))
+        (should (equal (codex-emacs-highlight--bounds [2 3]) '(7 . 19)))))))
+
+(codex-test-deftest codex-highlight-preserves-active-selection-in-separate-reused-pane ()
+  (codex-highlight-test--fixture
+    (switch-to-buffer buffer)
+    (let ((transient-mark-mode t) (origin (selected-window)))
+      (goto-char 2) (set-mark 5) (setq mark-active t)
+      (dolist (center '(nil t))
+        (codex-emacs-view-open (codex-highlight-test--request file [2 3] nil nil center))
+        (should (eq (selected-window) origin))
+        (should (= (point) 2)) (should (= (mark) 5)) (should mark-active)
+        (should (= (length (window-list)) 2))
+        (let ((right (window-in-direction 'right origin)))
+          (should-not (overlay-get (codex-emacs-highlight--get buffer) 'window))
+          (should (equal (codex-emacs-highlight--lines origin) [2 3]))
+          (should (equal (codex-emacs-highlight--lines right) [2 3]))
+          (should (= (window-point right) 7)))))))
+
+(codex-test-deftest codex-highlight-replacement-and-clear-leave-other-overlays-alone ()
+  (codex-highlight-test--fixture
+    (codex-emacs-view-open (codex-highlight-test--request file [2 2]))
+    (let ((first (codex-emacs-highlight--get buffer))
+          (other (make-overlay 1 3 buffer)))
+      (unwind-protect
+          (progn
+            (codex-emacs-view-open (codex-highlight-test--request file [2 3]))
+            (should-not (overlay-buffer first))
+            (should (overlay-buffer other))
+            (codex-emacs-highlight-clear)
+            (should-not (codex-emacs-highlight--get buffer))
+            (should (overlay-buffer other)))
+        (delete-overlay other)))))
+
+(codex-test-deftest codex-highlight-review-resumes-edited-range-and-clear-forgets-it ()
+  (codex-highlight-test--fixture
+    (codex-emacs-view-open (codex-highlight-test--request file [2 3] "review" nil t))
+    (with-current-buffer buffer (goto-char (point-min)) (insert "new\n"))
+    (codex-emacs-review--capture (selected-frame))
+    (should (equal (alist-get 'lines (plist-get (gethash root codex-emacs-review--projects) :request)) [3 4]))
+    ;; Simulate the frame having closed after its capture hook ran.
+    (setf (plist-get (gethash root codex-emacs-review--projects) :frame) nil)
+    (codex-emacs-review-resume root)
+    (should (equal (codex-emacs-highlight--lines (selected-window)) [3 4]))
+    (should (eq t (alist-get 'center (plist-get (gethash root codex-emacs-review--projects) :request))))
+    (codex-emacs-highlight-clear)
+    (should-not (alist-get 'lines (plist-get (gethash root codex-emacs-review--projects) :request)))
+    (should-not (alist-get 'center (plist-get (gethash root codex-emacs-review--projects) :request)))
+    (codex-emacs-review-resume root)
+    (should-not (codex-emacs-highlight--get buffer))))
+
+(codex-test-deftest codex-highlight-review-pair-preserves-selected-source-and-anchor ()
+  (codex-highlight-test--fixture
+    (let ((diff (generate-new-buffer " *highlight test diff*"))
+          (transient-mark-mode t) (window-min-width 8))
+      (unwind-protect
+          (cl-letf (((symbol-function 'codex-emacs-git-diff--buffer) (lambda (&rest _) diff)))
+            (with-current-buffer diff (setq default-directory root))
+            (codex-emacs-view-open (codex-highlight-test--request file [2 3] "review" t))
+            (let ((origin (selected-window)))
+              (with-current-buffer buffer (goto-char 2) (set-mark 5) (setq mark-active t))
+              (dotimes (_ 2)
+                (codex-emacs-view-open (codex-highlight-test--request file [2 3] "review" t))
+                (should (eq origin (selected-window)))
+                (should (= (window-point origin) 2))
+                (should (= 3 (length (window-list))))
+                (let ((source (frame-parameter nil 'codex-emacs-review-source-window)))
+                  (should (eq source (window-in-direction 'right origin)))
+                  (should (eq (window-buffer (window-in-direction 'right source)) diff))
+                  (should (equal (codex-emacs-highlight--lines source) [2 3]))))))
+        (kill-buffer diff)))))
+
+(codex-test-deftest codex-highlight-review-preserves-selection-in-diff-pane ()
+  (codex-highlight-test--fixture
+    (let ((diff (generate-new-buffer " *highlight selected diff*"))
+          (replacement (generate-new-buffer " *highlight next diff*"))
+          (transient-mark-mode t) (window-min-width 8))
+      (unwind-protect
+          (cl-letf (((symbol-function 'codex-emacs-git-diff--buffer) (lambda (&rest _) diff)))
+            (with-current-buffer diff (setq default-directory root) (insert "example diff\n"))
+            (with-current-buffer replacement (setq default-directory root))
+            (codex-emacs-view-open (codex-highlight-test--request file [2 3] "review" t))
+            (select-window (window-in-direction 'right (selected-window)))
+            (let ((selected (selected-window)) (old-diff diff))
+              (goto-char 2) (set-mark 5) (setq mark-active t)
+              (setq diff replacement)
+              (dotimes (_ 2)
+                (codex-emacs-view-open (codex-highlight-test--request file [2 3] "review" t))
+                (should (eq selected (selected-window)))
+                (should (eq old-diff (window-buffer selected)))
+                (should (= (point) 2)) (should (= (mark) 5)) (should mark-active)
+                (should (= 3 (length (window-list)))))))
+        (dolist (test-buffer (list (get-buffer " *highlight selected diff*") replacement))
+          (when (buffer-live-p test-buffer) (kill-buffer test-buffer)))))))
+
+(codex-test-deftest codex-highlight-real-diff-refresh-does-not-rewrite-selected-text ()
+  (codex-highlight-test--fixture
+    (let ((default-directory root) (before-buffers (buffer-list))
+          (transient-mark-mode t) (window-min-width 8))
+      (unwind-protect
+          (progn
+            (should (= 0 (process-file "git" nil nil nil "init" "--quiet")))
+            (should (= 0 (process-file "git" nil nil nil "add" "--" "source.txt")))
+            (with-temp-file file (insert "first\nsecond changed\nthird"))
+            ;; Only this fixture's timestamp: permit a second simulated disk write.
+            (with-current-buffer buffer (set-visited-file-modtime))
+            (codex-emacs-view-open (codex-highlight-test--request file [2 3] "review" t))
+            (select-window (window-in-direction 'right (selected-window)))
+            (goto-char 2) (set-mark 5) (setq mark-active t)
+            (let ((selected (selected-window)) (old (current-buffer))
+                  (old-text (buffer-string)))
+              (with-temp-file file (insert "first\nsecond changed again\nthird"))
+              (dotimes (_ 2)
+                (codex-emacs-view-open (codex-highlight-test--request file [2 3] "review" t))
+                (should (eq selected (selected-window)))
+                (should (eq old (window-buffer selected)))
+                (should (equal old-text (buffer-string)))
+                (should (= (point) 2)) (should (= (mark) 5)) (should mark-active)
+                (should (= 3 (length (window-list))))
+                (let* ((source (frame-parameter nil 'codex-emacs-review-source-window))
+                       (new (window-buffer (window-in-direction 'right source))))
+                  (should-not (eq old new))
+                  (with-current-buffer new
+                    (should (string-match-p "second changed again" (buffer-string))))))))
+        (dolist (new (cl-set-difference (buffer-list) before-buffers))
+          (when (buffer-live-p new) (kill-buffer new)))))))
+
+;;; codex-emacs-highlight-test.el ends here
