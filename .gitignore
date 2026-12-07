@@ -1,0 +1,17 @@
+# Local editor and agent state
+*~
+\#*\#
+.#*
+*.elc
+*.eln
+.dir-locals-2.el
+.agents/
+.codex/
+.aws/
+.env
+.env.*
+!.env.example
+
+# Local test output
+*.log
+coverage/
